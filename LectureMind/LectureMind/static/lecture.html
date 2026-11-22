@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LectureMind · Lecture</title>
+  <link rel="stylesheet" href="/static/style.css" />
+  <script src="/static/vendor/marked.min.js"></script>
+  <script src="/static/vendor/purify.min.js"></script>
+  <script src="/static/common.js"></script>
+</head>
+<body>
+  <div class="study">
+    <!-- LEFT: video + transcript -->
+    <section class="left">
+      <div class="row bar-top">
+        <a href="/lectures" class="muted" style="text-decoration: none" title="Back">←</a>
+        <b id="title">…</b>
+        <span id="dur" class="mono small muted" style="margin-left: auto"></span>
+      </div>
+      <video id="video" controls preload="metadata"></video>
+      <div class="row small muted bar-top" style="padding: 7px 14px">
+        <b style="letter-spacing: .06em">📜 TRANSCRIPT</b>
+        <label style="margin-left: auto"><input type="checkbox" id="follow" checked /> Follow video</label>
+      </div>
+      <div class="transcript" id="transcript"></div>
+    </section>
+
+    <!-- RIGHT: Chat / Study guide / Quiz -->
+    <section class="right">
+      <div class="tabs">
+        <button data-tab="ask" class="on">💬 Chat</button>
+        <button data-tab="guide">📝 Summary</button>
+        <button data-tab="quiz">🧪 Quiz</button>
+      </div>
+
+      <div id="tab-ask" style="display: flex; flex-direction: column; flex: 1; min-height: 0">
+        <div class="panel" id="chat">
+          <div class="welcome" id="welcome">
+            <div class="bigicon">🤖</div>
+            <h2>Ask anything about this lecture</h2>
+            <p class="muted small">Answers come only from the lecture. Click a <span class="chip">S1 · 01:05</span> chip to jump to that moment.</p>
+            <div class="suggest" id="suggest"></div>
+          </div>
+        </div>
+        <form class="askbox" id="askform">
+          <textarea id="question" placeholder="Message LectureMind…  (Enter to send, Shift+Enter for new line)" required></textarea>
+          <button class="primary" id="askbtn">Send ➤</button>
+        </form>
+      </div>
+      <div id="tab-guide" class="panel hidden"></div>
+      <div id="tab-quiz" class="panel hidden"></div>
+    </section>
+  </div>
+
+  <script>
+    const lectureId = location.pathname.split("/").pop();
+    const video = document.getElementById("video");
+    let kind = "video";
+    // where something is: "04:10" in a video, "p.4" in a PDF (start holds the page number for PDFs)
+    const where = (s) => (kind === "pdf" ? `p.${Math.round(s.start)}` : fmt(s.start));
+    const span = (s) => (kind === "pdf" ? `page ${Math.round(s.start)}` : `${fmt(s.start)} → ${fmt(s.end)}`);
+    const transcriptEl = document.getElementById("transcript");
+    let segments = [];
+
+    // ================================================================ video + transcript
+    function seek(start, end) {
+      if (kind === "pdf") {
+        const page = Math.round(start);
+        document.getElementById("pdf").src = `/api/lectures/${lectureId}/video?page=${page}#page=${page}`;
+        document.querySelectorAll(".seg").forEach((el) => {
+          const s = segments[el.dataset.i];
+          el.classList.toggle("cited", Math.round(s.start) === page);
+        });
+        transcriptEl.querySelector(".seg.cited")?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        return;
+      }
+      video.currentTime = start;
+      video.play().catch(() => {});
+      document.getElementById("follow").checked = true;
+      document.querySelectorAll(".seg").forEach((el) => {
+        const s = segments[el.dataset.i];
+        el.classList.toggle("cited", end != null && s.end > start && s.start < end);
+      });
+    }
+
+    function renderTranscript() {
+      transcriptEl.innerHTML = segments.length
+        ? segments.map((s, i) => `<div class="seg" data-i="${i}"><span class="t mono">${where(s)}</span><span>${esc(s.text)}</span></div>`).join("")
+        : '<p class="muted small" style="padding:10px">No transcript.</p>';
+    }
+    transcriptEl.onclick = (e) => {
+      const el = e.target.closest(".seg");
+      if (el) seek(segments[el.dataset.i].start);
+    };
+    transcriptEl.onwheel = () => (document.getElementById("follow").checked = false);
+
+    let activeIdx = -1;
+    video.ontimeupdate = () => {
+      const t = video.currentTime;
+      let idx = -1;
+      for (let i = 0; i < segments.length && segments[i].start <= t; i++) idx = i;
+      if (idx === activeIdx) return;
+      transcriptEl.querySelector(".seg.active")?.classList.remove("active");
+      const el = transcriptEl.querySelector(`.seg[data-i="${idx}"]`);
+      if (el) {
+        el.classList.add("active");
+        if (document.getElementById("follow").checked) el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      }
+      activeIdx = idx;
+    };
+
+    // ================================================================ tabs
+    document.querySelectorAll(".tabs button").forEach((b) => {
+      b.onclick = () => {
+        document.querySelectorAll(".tabs button").forEach((x) => x.classList.toggle("on", x === b));
+        for (const t of ["ask", "guide", "quiz"]) document.getElementById("tab-" + t).classList.toggle("hidden", t !== b.dataset.tab);
+        if (b.dataset.tab === "guide") loadGuide();
+        if (b.dataset.tab === "quiz") loadQuiz();
+      };
+    });
+
+    // ================================================================ Chat (ChatGPT-style, streamed)
+    const chat = document.getElementById("chat");
+    const SUGGESTIONS = ["Summarise this lecture in 5 points", "What are the key definitions?",
+                         "Explain the hardest concept simply", "What examples were given?"];
+    document.getElementById("suggest").innerHTML = SUGGESTIONS.map((s) => `<button type="button">${s}</button>`).join("");
+    document.getElementById("suggest").onclick = (e) => { if (e.target.tagName === "BUTTON") send(e.target.textContent); };
+
+    // [S1] in the answer -> clickable chip that seeks the video
+    function answerHtml(text, sources) {
+      return md(text).replace(/\[S(\d+)\]/g, (m, n) => {
+        const s = sources[n - 1];
+        return s ? `<button class="chip" data-start="${s.start}" data-end="${s.end}" title="${esc(s.text.slice(0, 200))}">S${n} · ${where(s)}</button>` : "";
+      });
+    }
+
+    function addUser(text) {
+      document.getElementById("welcome")?.remove();
+      chat.insertAdjacentHTML("beforeend", `<div class="msg user"><div class="bubble">${esc(text)}</div></div>`);
+    }
+
+    function addBot() {
+      const el = document.createElement("div");
+      el.className = "msg bot";
+      el.innerHTML = `<div class="avatar">🤖</div><div style="min-width:0;flex:1">
+        <div class="bubble"><span class="dots"><span></span><span></span><span></span></span>
+          <span class="muted small">Searching the lecture…</span></div><div class="extra"></div></div>`;
+      chat.appendChild(el);
+      chat.scrollTop = chat.scrollHeight;
+      return { bubble: el.querySelector(".bubble"), extra: el.querySelector(".extra") };
+    }
+
+    function finishBot(ui, item) {
+      const cited = item.sources.filter((s) => s.cited);
+      ui.bubble.classList.remove("typing");
+      ui.bubble.innerHTML = answerHtml(item.answer, item.sources);
+      ui.extra.innerHTML = `
+        ${item.sources.length && !cited.length && !/couldn't find/i.test(item.answer)
+          ? '<p class="warn">⚠ This answer cites no lecture evidence. Verify it before relying on it.</p>' : ""}
+        <div class="msg-tools">
+          <button class="copy">📋 Copy</button>
+          ${item.sources.length ? `<button class="toggle">📚 ${cited.length} cited / ${item.sources.length} sources</button>` : ""}
+          ${item.latency_ms != null ? `<span>⚡ ${(item.latency_ms / 1000).toFixed(1)} s</span>` : ""}
+        </div>
+        <div class="srcs hidden">${item.sources.map((s) => `
+          <div class="src ${s.cited ? "" : "uncited"}" data-start="${s.start}" data-end="${s.end}">
+            <span class="mono" style="color:var(--accent)">${s.label} · ${span(s)}</span>
+            <span class="muted"> · ${s.cited ? "cited" : "retrieved only"}${s.rerank_score != null ? " · rerank " + s.rerank_score.toFixed(2) : ""}</span>
+            <div class="muted" style="margin-top:3px">${esc(s.text.slice(0, 220))}…</div></div>`).join("")}</div>`;
+      ui.extra.querySelector(".copy").onclick = () => navigator.clipboard.writeText(item.answer).then(() => toast("Copied ✔"));
+      const tg = ui.extra.querySelector(".toggle");
+      if (tg) tg.onclick = () => ui.extra.querySelector(".srcs").classList.toggle("hidden");
+    }
+
+    chat.onclick = (e) => {
+      const el = e.target.closest("[data-start]");
+      if (el) seek(Number(el.dataset.start), Number(el.dataset.end));
+    };
+
+    const askform = document.getElementById("askform");
+    const question = document.getElementById("question");
+    const askbtn = document.getElementById("askbtn");
+    let controller = null;
+    question.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); askform.requestSubmit(); } };
+    askform.onsubmit = (e) => {
+      e.preventDefault();
+      if (controller) { controller.abort(); return; } // button works as "Stop" while answering
+      send(question.value);
+    };
+
+    async function send(text) {
+      const q = text.trim();
+      if (!q || controller) return;
+      question.value = "";
+      addUser(q);
+      const ui = addBot();
+      controller = new AbortController();
+      askbtn.textContent = "■ Stop";
+      let sources = [], answer = "";
+      try {
+        const res = await fetch(`/api/lectures/${lectureId}/ask/stream`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ question: q }), signal: controller.signal,
+        });
+        if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || res.statusText);
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = "";
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          let nl;
+          while ((nl = buf.indexOf("\n")) >= 0) {
+            const line = buf.slice(0, nl);
+            buf = buf.slice(nl + 1);
+            if (!line.trim()) continue;
+            const ev = JSON.parse(line);
+            if (ev.type === "sources") {
+              sources = ev.sources;
+              ui.bubble.innerHTML = `<span class="dots"><span></span><span></span><span></span></span>
+                <span class="muted small">Found ${sources.length} lecture passages, thinking…</span>`;
+            } else if (ev.type === "token") {
+              answer += ev.t;
+              ui.bubble.classList.add("typing");
+              ui.bubble.innerHTML = answerHtml(answer, sources);
+              chat.scrollTop = chat.scrollHeight;
+            } else if (ev.type === "done") {
+              finishBot(ui, ev);
+              window.refreshSidebar?.();
+            } else if (ev.type === "error") {
+              throw new Error(ev.detail);
+            }
+          }
+        }
+      } catch (err) {
+        ui.bubble.classList.remove("typing");
+        if (err.name === "AbortError") ui.extra.innerHTML = '<p class="muted small">⏹ Stopped.</p>';
+        else ui.bubble.innerHTML = `<span class="error">⚠ ${esc(err.message)}</span>`;
+      }
+      controller = null;
+      askbtn.textContent = "Send ➤";
+      chat.scrollTop = chat.scrollHeight;
+    }
+
+    // ================================================================ Summary (study guide)
+    const guideEl = document.getElementById("tab-guide");
+    const quizEl = document.getElementById("tab-quiz");
+
+    function withTimeChips(html) {
+      return html
+        .replace(/\[(\d{1,2}):(\d{2})(?::(\d{2}))?\]/g, (m, a, b, c) => {
+          const secs = c ? +a * 3600 + +b * 60 + +c : +a * 60 + +b;
+          return `<button class="chip" data-start="${secs}">⏱ ${m.slice(1, -1)}</button>`;
+        })
+        .replace(/\[p\.?\s?(\d+)\]/gi, (m, n) => `<button class="chip" data-start="${n}">📄 p.${n}</button>`);
+    }
+    guideEl.onclick = (e) => {
+      const el = e.target.closest("[data-start]");
+      if (el) seek(Number(el.dataset.start));
+    };
+
+    function emptyState(el, kind, icon, title, text) {
+      el.innerHTML = `<div class="welcome"><div class="bigicon">${icon}</div><h2>${title}</h2>
+        <p class="muted small">${text}</p><button class="primary" id="gen-${kind}">✨ Generate</button></div>`;
+      document.getElementById("gen-" + kind).onclick = () => generate(kind);
+    }
+
+    async function generate(kind) {
+      const el = kind === "study_guide" ? guideEl : quizEl;
+      el.innerHTML = `<div class="welcome"><div class="loader"></div>
+        <p class="muted">Reading the whole lecture with the local AI… this can take a few minutes.</p></div>`;
+      try {
+        const doc = await api(`/api/lectures/${lectureId}/docs/${kind}`, { method: "POST" });
+        kind === "study_guide" ? showGuide(doc.content) : startQuiz(doc.content);
+      } catch (err) {
+        el.innerHTML = `<div class="welcome"><p class="error">⚠ ${esc(err.message)}</p><button id="retry">Try again</button></div>`;
+        document.getElementById("retry").onclick = () => generate(kind);
+      }
+    }
+
+    async function loadGuide() {
+      if (guideEl.dataset.loaded) return;
+      guideEl.dataset.loaded = 1;
+      const doc = await api(`/api/lectures/${lectureId}/docs/study_guide`);
+      doc.content ? showGuide(doc.content)
+        : emptyState(guideEl, "study_guide", "📝", "Lecture summary", "Revision notes from the whole lecture, every point linked to its timestamp.");
+    }
+    function showGuide(markdown) {
+      guideEl.innerHTML = `<div class="row" style="justify-content:flex-end;margin-bottom:8px">
+          <button id="copy-guide" class="small">📋 Copy</button><button id="regen-guide" class="small">↻ Regenerate</button></div>
+        <div class="card bubble fade-up" style="max-width:none">${withTimeChips(md(markdown))}</div>`;
+      document.getElementById("regen-guide").onclick = () => generate("study_guide");
+      document.getElementById("copy-guide").onclick = () => navigator.clipboard.writeText(markdown).then(() => toast("Copied ✔"));
+    }
+
+    // ================================================================ Quiz (one question at a time)
+    async function loadQuiz() {
+      if (quizEl.dataset.loaded) return;
+      quizEl.dataset.loaded = 1;
+      const doc = await api(`/api/lectures/${lectureId}/docs/quiz`);
+      doc.content && doc.content.length ? startQuiz(doc.content)
+        : emptyState(quizEl, "quiz", "🧪", "Test yourself", "A 10-question quiz from the whole lecture: MCQs, concepts and applications.");
+    }
+
+    function startQuiz(questions) {
+      if (!questions.length) { emptyState(quizEl, "quiz", "🧪", "No questions", "The AI returned no questions. Try again."); return; }
+      let i = 0, score = 0;
+
+      function show() {
+        const q = questions[i];
+        quizEl.innerHTML = `
+          <div class="row small muted"><b>Question ${i + 1} / ${questions.length}</b>
+            <span class="pill ready" style="margin-left:6px">${esc(q.type)}</span>
+            <span style="margin-left:auto">🏆 Score: ${score}</span></div>
+          <div class="qprog"><div style="width:${(i / questions.length) * 100}%"></div></div>
+          <div class="card qcard">
+            <div class="qtext">${esc(q.question)}</div>
+            <div id="opts"></div>
+            <div id="after"></div>
+          </div>`;
+        const opts = quizEl.querySelector("#opts");
+        const after = quizEl.querySelector("#after");
+        const explain = () => `<div class="explain">${q.type !== "mcq" ? `<b>Answer:</b> ${esc(q.answer)}<br>` : ""}${esc(q.explanation)}
+            ${q.start != null ? `<div style="margin-top:8px"><button class="chip" data-start="${q.start}">${kind === "pdf" ? "📄 see it on" : "⏱ see it in the lecture at"} ${where(q)}</button></div>` : ""}</div>
+          <div style="text-align:right;margin-top:12px"><button class="primary" id="next">${i + 1 < questions.length ? "Next →" : "See score 🎉"}</button></div>`;
+        const next = () => { i++; i < questions.length ? show() : finish(); };
+
+        if (q.type === "mcq") {
+          q.options.forEach((opt, k) => {
+            const b = document.createElement("button");
+            b.className = "opt";
+            b.innerHTML = `<span class="k">${"ABCD"[k] || k + 1}</span><span>${esc(opt)}</span>`;
+            b.onclick = () => {
+              opts.querySelectorAll(".opt").forEach((x) => {
+                x.disabled = true;
+                if (x.textContent.slice(1) === q.answer) x.classList.add("correct");
+              });
+              if (opt === q.answer) { score++; toast("Correct! 🎯"); } else b.classList.add("wrong");
+              after.innerHTML = explain();
+              after.querySelector("#next").onclick = next;
+            };
+            opts.appendChild(b);
+          });
+        } else {
+          opts.innerHTML = `<button class="primary" id="reveal">👀 Show answer</button>`;
+          opts.querySelector("#reveal").onclick = () => {
+            opts.innerHTML = `<p class="muted small">Did you get it right?</p>
+              <div class="row"><button id="yes">✅ I got it</button><button id="no">❌ Missed it</button></div>`;
+            after.innerHTML = explain();
+            after.querySelector("#next").classList.add("hidden");
+            const pick = (ok) => { if (ok) score++; next(); };
+            opts.querySelector("#yes").onclick = () => pick(true);
+            opts.querySelector("#no").onclick = () => pick(false);
+          };
+        }
+      }
+
+      function finish() {
+        const pct = Math.round((score / questions.length) * 100);
+        const msg = pct >= 80 ? "Outstanding! 🏆" : pct >= 60 ? "Nice work! 👏" : pct >= 40 ? "Getting there 💪" : "Rewatch and try again 📚";
+        quizEl.innerHTML = `<div class="card qcard" style="text-align:center">
+            <div class="muted">Your score</div>
+            <div class="score-big grad-text">${score} / ${questions.length}</div>
+            <h2>${msg}</h2>
+            <div class="qprog"><div style="width:${pct}%"></div></div>
+            <div class="row" style="justify-content:center"><button id="again">↻ Try again</button>
+              <button class="primary" id="newquiz">✨ New quiz</button></div></div>`;
+        quizEl.querySelector("#again").onclick = () => startQuiz(questions);
+        quizEl.querySelector("#newquiz").onclick = () => generate("quiz");
+        if (pct >= 60) confetti();
+      }
+
+      show();
+    }
+    quizEl.onclick = (e) => {
+      const el = e.target.closest(".chip[data-start]");
+      if (el) seek(Number(el.dataset.start));
+    };
+
+    // ================================================================ start
+    (async () => {
+      await renderNav("lectures");
+      const sidebar = await renderSidebar(lectureId);
+      window.refreshSidebar = sidebar.refresh;
+      const lecture = await api(`/api/lectures/${lectureId}`);
+      document.title = "LectureMind · " + lecture.title;
+      document.getElementById("title").textContent = lecture.title;
+      kind = lecture.kind || "video";
+      if (kind === "pdf") {
+        // PDF instead of video: show it in the browser's PDF viewer, pages list instead of transcript
+        video.outerHTML = `<iframe id="pdf" src="/api/lectures/${lectureId}/video" title="PDF"
+          style="width:100%;height:55vh;border:0;background:#fff;display:block"></iframe>`;
+        document.getElementById("dur").textContent = `${lecture.duration || "?"} pages`;
+        document.querySelector("#follow").parentElement.classList.add("hidden");
+        document.querySelector(".bar-top b[style]").textContent = "📄 PAGES";
+        document.querySelector("#welcome .chip").textContent = "S1 · p.4";
+        document.querySelector("#welcome p").innerHTML =
+          'Answers come only from this PDF. Click a <span class="chip">S1 · p.4</span> chip to open that page.';
+      } else {
+        document.getElementById("dur").textContent = fmt(lecture.duration);
+        video.src = `/api/lectures/${lectureId}/video`;
+      }
+      segments = await api(`/api/lectures/${lectureId}/transcript`);
+      renderTranscript();
+      for (const item of await api(`/api/lectures/${lectureId}/questions`)) {
+        addUser(item.question);
+        finishBot(addBot(), item);
+      }
+    })();
+  </script>
+</body>
+</html>

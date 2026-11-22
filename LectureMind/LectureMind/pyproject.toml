@@ -1,0 +1,9 @@
+[tool.ruff]
+line-length = 130
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["B008"]  # FastAPI's Depends()/File()/Form() in defaults is the normal pattern
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

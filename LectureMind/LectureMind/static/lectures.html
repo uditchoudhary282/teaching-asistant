@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LectureMind · Lectures</title>
+  <link rel="stylesheet" href="/static/style.css" />
+  <script src="/static/common.js"></script>
+</head>
+<body>
+  <main>
+    <h1>Your <span class="grad-text">lectures</span></h1>
+    <p class="muted">Drop a lecture video, or PDF notes if you don't have the video. It is indexed in the background. Then open it and chat with it.</p>
+
+    <!-- drag & drop upload -->
+    <div class="drop" id="drop" style="margin-top: 20px">
+      <div class="big">🎬</div>
+      <b>Drag &amp; drop a lecture video or PDF here</b>
+      <span class="muted small">or click to choose · MP4, MOV, MKV, AVI, WebM, MP3, WAV, PDF</span>
+      <div id="uploading" class="hidden" style="max-width: 420px; margin: 14px auto 0">
+        <div class="small" id="upname"></div>
+        <div class="upbar"><div id="upfill" style="width: 0%"></div></div>
+      </div>
+    </div>
+    <input type="file" id="file" accept=".mp4,.mov,.mkv,.avi,.webm,.mp3,.wav,.m4a,.pdf" hidden />
+
+    <div class="grid" id="grid"></div>
+    <p id="empty" class="muted hidden" style="text-align: center; margin-top: 34px">No lectures yet. Your first upload will appear here.</p>
+  </main>
+
+  <script>
+    const grid = document.getElementById("grid");
+    const STEPS = [
+      { ico: "🔊", label: "Audio", match: /extract|waiting|queued/i },
+      { ico: "🗣️", label: "Whisper", match: /transcrib/i },
+      { ico: "🧩", label: "Chunks", match: /chunk/i },
+      { ico: "🧠", label: "FAISS", match: /embed|faiss/i },
+      { ico: "✅", label: "Ready", match: /ready/i },
+    ];
+    const PDF_STEPS = [
+      { ico: "📄", label: "Read PDF", match: /read|waiting|queued/i },
+      { ico: "🧩", label: "Chunks", match: /chunk/i },
+      { ico: "🧠", label: "FAISS", match: /embed|faiss/i },
+      { ico: "✅", label: "Ready", match: /ready/i },
+    ];
+    const stepsFor = (l) => (l.kind === "pdf" ? PDF_STEPS : STEPS);
+    let lectures = [];
+    let timer = null;
+
+    function stepIndex(l) {
+      if (l.status === "ready") return stepsFor(l).length;
+      const i = stepsFor(l).findIndex((s) => s.match.test(l.step || ""));
+      return i < 0 ? 0 : i;
+    }
+
+    function pipeline(l) {
+      const now = stepIndex(l);
+      return `<div class="pipeline">${stepsFor(l).map((s, i) => {
+        let cls = i < now ? "done" : i === now ? "now" : "";
+        if (l.status === "failed" && i === now) cls = "failed";
+        if (l.status === "ready") cls = "done";
+        return `<div class="pstep ${cls}"><div class="ico">${s.ico}</div>${s.label}</div>`;
+      }).join("")}</div>`;
+    }
+
+    function card(l) {
+      const busy = l.status === "processing" || l.status === "uploaded";
+      const pill = busy
+        ? `<span class="pill processing">${esc(l.step || "Queued")} · ${Math.round(l.progress * 100)}%</span>`
+        : `<span class="pill ${l.status}">${l.status === "ready" ? "Ready" : "Failed"}</span>`;
+      return `<div class="lec">
+        <div class="row" style="justify-content:space-between;align-items:flex-start">
+          <h3>${esc(l.title)}</h3>${pill}
+        </div>
+        <div class="meta">${l.kind === "pdf"
+            ? `<span>📄 PDF${l.duration ? ` · ${l.duration} pages` : ""}</span>`
+            : `<span class="mono">🎬 ${fmt(l.duration)}</span>${l.language ? `<span>🌐 ${esc(l.language.toUpperCase())}</span>` : ""}`}
+          ${l.processing_seconds != null ? `<span>⚡ processed in ${Math.round(l.processing_seconds)}s</span>` : ""}</div>
+        ${pipeline(l)}
+        ${busy ? `<div class="upbar"><div style="width:${l.progress * 100}%"></div></div>` : ""}
+        ${l.error ? `<div class="small error">${esc(l.error)}</div>` : ""}
+        <div class="actions">
+          ${l.status === "ready" ? `<a class="btn primary" href="/lecture/${l.id}">💬 Open</a>` : ""}
+          <button data-act="rename" data-id="${l.id}">✏️ Rename</button>
+          ${busy ? "" : `<button data-act="reprocess" data-id="${l.id}" title="Reprocess">↻</button>`}
+          <button class="danger" data-act="delete" data-id="${l.id}" title="Delete">🗑</button>
+        </div></div>`;
+    }
+
+    async function load() {
+      lectures = await api("/api/lectures");
+      grid.innerHTML = lectures.map(card).join("");
+      document.getElementById("empty").classList.toggle("hidden", lectures.length > 0);
+      clearTimeout(timer);
+      if (lectures.some((l) => l.status === "processing" || l.status === "uploaded")) timer = setTimeout(load, 2000);
+    }
+
+    grid.onclick = async (e) => {
+      const b = e.target.closest("button[data-act]");
+      if (!b) return;
+      const id = Number(b.dataset.id);
+      if (b.dataset.act === "rename") {
+        const title = prompt("New title", lectures.find((l) => l.id === id).title);
+        if (title && title.trim()) await api(`/api/lectures/${id}`, { method: "PATCH", body: { title } });
+      }
+      if (b.dataset.act === "reprocess") await api(`/api/lectures/${id}/reprocess`, { method: "POST" });
+      if (b.dataset.act === "delete") {
+        if (!confirm("Delete this lecture, its transcript, index and chats?")) return;
+        await api(`/api/lectures/${id}`, { method: "DELETE" });
+        toast("Lecture deleted");
+      }
+      load();
+      sidebar?.refresh();
+    };
+
+    // ---- drag & drop upload with progress (XMLHttpRequest reports upload progress) ----
+    const drop = document.getElementById("drop");
+    const fileInput = document.getElementById("file");
+    drop.onclick = () => fileInput.click();
+    drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
+    drop.ondragleave = () => drop.classList.remove("over");
+    drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); if (e.dataTransfer.files[0]) upload(e.dataTransfer.files[0]); };
+    fileInput.onchange = () => { if (fileInput.files[0]) upload(fileInput.files[0]); fileInput.value = ""; };
+
+    function upload(file) {
+      const fd = new FormData();
+      fd.append("title", file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " "));
+      fd.append("file", file);
+      document.getElementById("uploading").classList.remove("hidden");
+      document.getElementById("upname").textContent = `Uploading ${file.name}…`;
+      const fill = document.getElementById("upfill");
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", "/api/lectures");
+      xhr.upload.onprogress = (ev) => (fill.style.width = `${(ev.loaded / ev.total) * 100}%`);
+      xhr.onload = () => {
+        document.getElementById("uploading").classList.add("hidden");
+        fill.style.width = "0%";
+        if (xhr.status < 300) { toast("Uploaded! Processing started 🚀"); load(); sidebar?.refresh(); }
+        else alert(JSON.parse(xhr.responseText).detail || "Upload failed");
+      };
+      xhr.onerror = () => { document.getElementById("uploading").classList.add("hidden"); alert("Upload failed"); };
+      xhr.send(fd);
+    }
+
+    let sidebar = null;
+    renderNav("lectures").then(async () => { sidebar = await renderSidebar(null); load(); });
+  </script>
+</body>
+</html>

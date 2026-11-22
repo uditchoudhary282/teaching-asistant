@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LectureMind · Login</title>
+  <link rel="stylesheet" href="/static/style.css" />
+  <script src="/static/common.js"></script>
+</head>
+<body>
+  <div class="center">
+    <form class="card login" id="form">
+      <div style="font-size: 38px">🎓</div>
+      <h1 style="margin-top: 4px">Lecture<span class="grad-text">Mind</span></h1>
+      <p class="muted small">Chat with your lecture videos. Every answer jumps to the exact second it was said.
+        Runs on a free local AI, with no API key.</p>
+      <label>Username <input type="text" id="username" required minlength="3" autocomplete="username" /></label>
+      <label>Password <input type="password" id="password" required minlength="6" autocomplete="current-password" /></label>
+      <p id="msg" class="error small"></p>
+      <div class="row" style="margin-top: 8px">
+        <button class="primary" type="submit" style="flex: 1">Log in</button>
+        <button type="button" id="register" style="flex: 1">Create account</button>
+      </div>
+    </form>
+  </div>
+  <script>
+    const form = document.getElementById("form");
+    const msg = document.getElementById("msg");
+    async function go(path) {
+      msg.textContent = "";
+      try {
+        await api(path, {
+          method: "POST",
+          body: { username: username.value, password: password.value },
+        });
+        location.href = "/lectures";
+      } catch (e) {
+        msg.textContent = e.message;
+      }
+    }
+    form.onsubmit = (e) => { e.preventDefault(); go("/api/login"); };
+    document.getElementById("register").onclick = () => form.reportValidity() && go("/api/register");
+  </script>
+</body>
+</html>

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LectureMind · Logs</title>
+  <link rel="stylesheet" href="/static/style.css" />
+  <script src="/static/common.js"></script>
+</head>
+<body>
+  <main>
+    <div class="row">
+      <div>
+        <h1>🧾 <span class="grad-text">Logs</span></h1>
+        <p class="muted">Logins, uploads, processing steps (with timings), questions and evaluations.</p>
+      </div>
+      <input type="text" id="filter" placeholder="Filter…" style="margin-left: auto" />
+      <label class="small"><input type="checkbox" id="auto" checked /> Auto-refresh</label>
+    </div>
+    <table style="margin-top: 16px">
+      <thead><tr><th style="width: 170px">Time (UTC)</th><th style="width: 120px">User</th><th style="width: 140px">Action</th><th>Detail</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </main>
+  <script>
+    let logs = [];
+    function render() {
+      const f = document.getElementById("filter").value.toLowerCase();
+      document.getElementById("rows").innerHTML = logs
+        .filter((l) => !f || JSON.stringify(l).toLowerCase().includes(f))
+        .map((l) => `<tr><td class="mono small">${esc(l.ts)}</td><td>${esc(l.username || "system")}</td>
+          <td><span class="pill ${/fail/.test(l.action) ? "failed" : "ready"}">${esc(l.action)}</span></td>
+          <td class="small">${esc(l.detail)}</td></tr>`).join("");
+    }
+    async function load() {
+      logs = await api("/api/logs");
+      render();
+    }
+    document.getElementById("filter").oninput = render;
+    setInterval(() => document.getElementById("auto").checked && load(), 5000);
+    renderNav("logs").then(() => { renderSidebar(null); load(); });
+  </script>
+</body>
+</html>

@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LectureMind · Evaluation</title>
+  <link rel="stylesheet" href="/static/style.css" />
+  <script src="/static/common.js"></script>
+</head>
+<body>
+  <main>
+    <h1>📊 <span class="grad-text">Evaluation</span></h1>
+    <p class="muted">
+      Write a few questions and the moment in the video where each answer is said.
+      LectureMind checks whether retrieval finds that moment, and compares <b>FAISS only</b> vs <b>FAISS + Cross-Encoder reranker</b>.
+    </p>
+
+    <div class="card" style="margin: 18px 0">
+      <div class="row">
+        <label>Lecture <select id="lecture"></select></label>
+        <label class="small"><input type="checkbox" id="answers" /> Also test the LLM answers (uses API credits)</label>
+        <button class="primary" id="run" style="margin-left: auto">Run evaluation</button>
+      </div>
+      <p class="small muted" style="margin: 14px 0 6px">Test questions (JSON). <code>timestamp</code> = where the answer is said (mm:ss or hh:mm:ss). For a PDF, use the page number, e.g. <code>"timestamp": 4</code>.</p>
+      <textarea id="tests" rows="9" class="mono small"></textarea>
+      <p id="msg" class="small"></p>
+    </div>
+
+    <div id="result" class="hidden">
+      <h2>Retrieval: did the top results contain the right moment?</h2>
+      <table id="summary"></table>
+      <div id="answerMetrics" style="margin-top: 22px"></div>
+      <h2 style="margin-top: 26px">Per question</h2>
+      <table id="details"></table>
+    </div>
+  </main>
+
+  <script>
+    const EXAMPLE = [
+      { question: "What is the Reynolds number?", timestamp: "04:10" },
+      { question: "When does flow become turbulent?", timestamp: "07:45" },
+      { question: "What does the no-slip condition say?", timestamp: "12:30" },
+    ];
+    document.getElementById("tests").value = JSON.stringify(EXAMPLE, null, 2);
+
+    function metricRow(name, m) {
+      return `<tr><td><b>${name}</b></td><td class="mono">${m["hit@1"]}%</td><td class="mono">${m["hit@3"]}%</td>
+              <td class="mono">${m["hit@6"]}%</td><td class="mono">${m.mrr}</td></tr>`;
+    }
+
+    document.getElementById("run").onclick = async () => {
+      const msg = document.getElementById("msg");
+      let tests;
+      try { tests = JSON.parse(document.getElementById("tests").value); }
+      catch { msg.innerHTML = '<span class="error">The test list is not valid JSON.</span>'; return; }
+      const btn = document.getElementById("run");
+      btn.disabled = true;
+      msg.textContent = `Running ${tests.length} questions…`;
+      try {
+        const r = await api("/api/evaluation", {
+          method: "POST",
+          body: { lecture_id: Number(document.getElementById("lecture").value), tests, test_answers: document.getElementById("answers").checked },
+        });
+        msg.textContent = `Done in ${r.seconds}s.`;
+        document.getElementById("result").classList.remove("hidden");
+        document.getElementById("summary").innerHTML =
+          `<tr><th>Setup</th><th>Hit@1</th><th>Hit@3</th><th>Hit@6</th><th>MRR</th></tr>` +
+          metricRow("FAISS only", r.faiss_only) + metricRow("FAISS + reranker (used by the app)", r.faiss_reranker);
+        document.getElementById("answerMetrics").innerHTML = r.answers
+          ? `<h2>Answers</h2><div class="metrics">
+              <div class="metric"><b>${r.answers["cited_any_source_%"]}%</b><span class="muted small">answers cite a source</span></div>
+              <div class="metric"><b>${r.answers["cited_correct_moment_%"]}%</b><span class="muted small">cite the correct moment</span></div>
+              <div class="metric"><b>${r.answers["refused_%"]}%</b><span class="muted small">said "couldn't find it"</span></div></div>`
+          : "";
+        document.getElementById("details").innerHTML =
+          `<tr><th>Question</th><th>Answer at</th><th>Rank (FAISS)</th><th>Rank (+reranker)</th>${r.answers ? "<th>Cited right moment</th>" : ""}</tr>` +
+          r.rows.map((x) => `<tr><td>${esc(x.question)}</td><td class="mono">${esc(x.timestamp)}</td>
+            <td class="mono">${x.rank_faiss ?? "miss"}</td><td class="mono">${x.rank_reranked ?? "miss"}</td>
+            ${r.answers ? `<td>${x.cited_right_moment ? "✅" : "❌"}</td>` : ""}</tr>`).join("");
+      } catch (e) {
+        msg.innerHTML = `<span class="error">${esc(e.message)}</span>`;
+      }
+      btn.disabled = false;
+    };
+
+    renderNav("evaluation").then(async () => {
+      renderSidebar(null);
+      const ready = (await api("/api/lectures")).filter((l) => l.status === "ready");
+      document.getElementById("lecture").innerHTML = ready.length
+        ? ready.map((l) => `<option value="${l.id}">${esc(l.title)}</option>`).join("")
+        : "<option>No processed lectures yet</option>";
+      document.getElementById("run").disabled = !ready.length;
+    });
+  </script>
+</body>
+</html>
